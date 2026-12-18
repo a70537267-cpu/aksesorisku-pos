@@ -1035,6 +1035,7 @@ end $$;`;
 
       syncAck: {},
       smartImport: { tab: 'text', text: '', items: [], costMode: 'average', statusText: '', isBusy: false },
+      grabManual: { channel: 'grab', search: '', category: 'Semua', modeFilter: 'all', draft: {} },
       lastReceiptTx: null,
       simCost: 20000,
 
@@ -2402,6 +2403,7 @@ end $$;`;
               <div class="flex flex-wrap gap-2">
                 <button type="button" onclick="app.openSmartImportModal()" class="flex-1 sm:flex-none px-3 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-sm transition">Scan WA / Foto</button>
                 <button type="button" onclick="app.openStockReportWaModal('inventory')" class="flex-1 sm:flex-none px-3 py-2 rounded-xl bg-green-600 hover:bg-green-700 text-white text-xs font-bold shadow-sm transition">Share Stok WA</button>
+                ${locked ? '' : `<button type="button" onclick="app.openGrabManualPriceModal('toko')" class="flex-1 sm:flex-none px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-sm transition">Harga Manual</button>`}
                 ${hideProfit ? '' : `
                   <button type="button" onclick="app.openConsignmentModal()" class="flex-1 sm:flex-none px-3 py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-700 text-white text-xs font-bold shadow-sm transition">
                     Titip Jual${consignSum.totalOwed > 0 ? ' (!)' : ''}
@@ -2729,6 +2731,315 @@ end $$;`;
           showToast('Produk dihapus.', 'info');
         } catch (err) {
           showToast(`Gagal hapus: ${err.message || err}`, 'error');
+        }
+      },
+
+      // -----------------------------------------------------------------------
+      // MENU HARGA JUAL MANUAL (SEMUA CHANNEL) + HITUNG LABA DARI MODAL
+      // -----------------------------------------------------------------------
+      parseGrabDraftPrice(raw) {
+        const cleaned = String(raw == null ? '' : raw).replace(/[^\d]/g, '');
+        const n = parseInt(cleaned, 10) || 0;
+        return n > 0 ? n : 0;
+      },
+
+      computeGrabManualRowMetrics(p, ch, rawDraft) {
+        const cost = Math.max(0, Number(p && p.cost_price) || 0);
+        const manualPrice = this.parseGrabDraftPrice(rawDraft);
+        const isManual = manualPrice > 0;
+        const autoPrice = getAutoPrice(cost, ch, this.settings);
+        const sellPrice = isManual ? manualPrice : autoPrice;
+        const fee = sellPrice > 0 ? calcPlatformFeeForOrder(sellPrice, ch, this.settings) : 0;
+        const net = Math.max(0, sellPrice - fee);
+        const grossDiff = sellPrice - cost; // Harga jual - modal
+        const profit = net - cost;          // Terima bersih - modal
+        const marginPct = cost > 0 ? Math.round((profit / cost) * 1000) / 10 : null;
+        return { cost, manualPrice, isManual, autoPrice, sellPrice, fee, net, grossDiff, profit, marginPct };
+      },
+
+      // Menghitung ringkasan status manual/auto, rugi, dan total perubahan lintas 4 channel
+      getGrabManualSummary() {
+        const ch = CHANNEL_KEYS.includes(this.grabManual.channel) ? this.grabManual.channel : 'toko';
+        const draft = this.grabManual.draft || {};
+        let manualCount = 0, autoCount = 0, lossCount = 0, changedCount = 0;
+        for (const p of this.products) {
+          const d = draft[p.id] || { toko: '', grab: '', grab2: '', shopee: '' };
+          const curRaw = d[ch];
+          const m = this.computeGrabManualRowMetrics(p, ch, curRaw);
+          if (m.isManual) manualCount++;
+          else autoCount++;
+          if (m.sellPrice > 0 && m.profit < 0) lossCount++;
+
+          const isChanged = CHANNEL_KEYS.some(k => {
+            const field = getCustomPriceField(k);
+            const oldVal = p[field] > 0 ? Math.round(Number(p[field])) : null;
+            const newVal = this.parseGrabDraftPrice(d[k]) || null;
+            return oldVal !== newVal;
+          });
+          if (isChanged) changedCount++;
+        }
+        return { manualCount, autoCount, lossCount, changedCount };
+      },
+
+      // Membuka modal harga jual manual untuk semua channel (Toko, Grab 1, Grab 2, Shopee)
+      openGrabManualPriceModal(ch = 'toko') {
+        if (this.isCashierLocked()) return this.handleLockButtonClick();
+        const draft = {};
+        for (const p of this.products) {
+          draft[p.id] = {
+            toko: p.custom_toko_price > 0 ? String(Math.round(Number(p.custom_toko_price))) : '',
+            grab: p.custom_grab_price > 0 ? String(Math.round(Number(p.custom_grab_price))) : '',
+            grab2: p.custom_grab2_price > 0 ? String(Math.round(Number(p.custom_grab2_price))) : '',
+            shopee: p.custom_shopee_price > 0 ? String(Math.round(Number(p.custom_shopee_price))) : ''
+          };
+        }
+        this.grabManual = {
+          channel: CHANNEL_KEYS.includes(ch) ? ch : 'toko',
+          search: '',
+          category: 'Semua',
+          modeFilter: 'all',
+          draft
+        };
+        this.openModal(
+          'Harga Jual Manual (Semua Channel) & Keuntungan',
+          this.buildGrabManualBodyHTML(),
+          `<button type="button" onclick="app.closeModal()" class="px-3 py-2 rounded-xl bg-slate-200 text-slate-800 text-xs font-bold">Batal</button>
+           <button type="button" id="gm-save-btn" onclick="app.saveGrabManualPrices()" class="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-extrabold">Simpan Harga Manual</button>`,
+          'sm:max-w-3xl',
+          'grab-manual'
+        );
+      },
+
+      switchGrabManualChannel(ch) {
+        this.grabManual.channel = CHANNEL_KEYS.includes(ch) ? ch : 'toko';
+        const body = document.getElementById('modal-body');
+        if (body) body.innerHTML = this.buildGrabManualBodyHTML();
+        this.refreshGrabManualSaveBtn();
+      },
+
+      buildGrabManualSummaryHTML() {
+        const ch = CHANNEL_KEYS.includes(this.grabManual.channel) ? this.grabManual.channel : 'toko';
+        const chShort = getChannelShortName(ch, this.settings);
+        const cfg = (this.settings.channels && this.settings.channels[ch]) || { commissionPct: 0, fixedFee: 0 };
+        const feeDesc = `${cfg.commissionPct || 0}%${cfg.fixedFee > 0 ? ` + ${formatRp(cfg.fixedFee)}` : ''}`;
+        const sum = this.getGrabManualSummary();
+        return `
+          <span class="px-2.5 py-1 rounded-full bg-teal-50 border border-teal-200 text-[10px] font-bold text-teal-800">${sum.manualCount} Manual</span>
+          <span class="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-600">${sum.autoCount} Auto</span>
+          <span class="px-2.5 py-1 rounded-full bg-orange-50 border border-orange-200 text-[10px] font-bold text-orange-700">Potongan ${escapeHtml(chShort)}: ${escapeHtml(feeDesc)}</span>
+          ${sum.lossCount > 0 ? `<span class="px-2.5 py-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold">${sum.lossCount} Rugi!</span>` : ''}`;
+      },
+
+      buildGrabManualCalcHTML(p, ch, rawDraft) {
+        const chShort = getChannelShortName(ch, this.settings);
+        const cfg = (this.settings.channels && this.settings.channels[ch]) || { commissionPct: 0, fixedFee: 0 };
+        const m = this.computeGrabManualRowMetrics(p, ch, rawDraft);
+        const feeDesc = `${cfg.commissionPct || 0}%${cfg.fixedFee > 0 ? ` + ${formatShortRp(cfg.fixedFee)}` : ''}`;
+
+        if (m.sellPrice <= 0) {
+          return `<div class="text-[10px] text-slate-400 font-medium">Isi harga jual manual ${escapeHtml(chShort)} untuk melihat hitungan keuntungan.</div>`;
+        }
+
+        const hasFee = m.fee > 0;
+        return `
+          <div class="p-2.5 rounded-xl border ${m.profit < 0 ? 'bg-rose-50/80 border-rose-200' : 'bg-slate-50 border-slate-200/80'} space-y-1 text-[11px]">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <span class="inline-flex items-center gap-1 font-bold ${m.isManual ? 'text-teal-700' : 'text-slate-500'}">
+                <span class="px-1.5 py-0.5 rounded text-[9px] font-extrabold ${m.isManual ? 'bg-teal-100 text-teal-800' : 'bg-slate-200 text-slate-600'}">${m.isManual ? 'MANUAL' : 'AUTO'}</span>
+                <span>Jual ${formatRp(m.sellPrice)}</span>
+              </span>
+              ${m.profit < 0 ? `<span class="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-extrabold">RUGI</span>` : ''}
+            </div>
+            ${hasFee ? `
+              <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-slate-600">
+                <span>Selisih (Jual−Modal): <b class="${m.grossDiff >= 0 ? 'text-slate-800' : 'text-rose-600'}">${m.grossDiff >= 0 ? '+' : ''}${formatRp(m.grossDiff)}</b></span>
+                <span class="text-orange-600">Potongan (${escapeHtml(feeDesc)}): <b>−${formatRp(m.fee)}</b></span>
+                <span>Terima Bersih: <b class="text-slate-900">${formatRp(m.net)}</b></span>
+              </div>
+              <div class="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                <span class="font-bold text-slate-700">Laba Bersih (Bersih − Modal)</span>
+                <b class="text-xs ${m.profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${m.profit >= 0 ? '+' : ''}${formatRp(m.profit)}${m.marginPct !== null ? ` <span class="text-[10px] font-semibold">(${m.marginPct}%)</span>` : ''}</b>
+              </div>` : `
+              <div class="flex items-center justify-between gap-2 pt-0.5">
+                <span class="font-bold text-slate-700">Keuntungan (Harga Jual − Modal)</span>
+                <b class="text-xs ${m.profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${m.profit >= 0 ? '+' : ''}${formatRp(m.profit)}${m.marginPct !== null ? ` <span class="text-[10px] font-semibold">(${m.marginPct}%)</span>` : ''}</b>
+              </div>`}
+            ${m.cost <= 0 ? `<div class="text-[10px] font-semibold text-amber-700">Modal produk masih Rp 0 — isi modal di Edit Produk agar laba akurat.</div>` : ''}
+          </div>`;
+      },
+
+      buildGrabManualBodyHTML() {
+        const gm = this.grabManual;
+        const ch = CHANNEL_KEYS.includes(gm.channel) ? gm.channel : 'toko';
+        const chShort = getChannelShortName(ch, this.settings);
+        const cfg = (this.settings.channels && this.settings.channels[ch]) || { commissionPct: 0, fixedFee: 0 };
+        const hasFee = (Number(cfg.commissionPct) || 0) > 0 || (Number(cfg.fixedFee) || 0) > 0;
+        const platformLabel = ch === 'toko' ? 'Toko / Offline' : (ch === 'shopee' ? 'Shopee Seller Centre' : `GrabMerchant (${chShort})`);
+        return `
+        <div class="space-y-3">
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-slate-100 p-1 rounded-xl">
+            ${CHANNEL_KEYS.map(k => {
+              const active = ch === k;
+              return `<button type="button" onclick="app.switchGrabManualChannel('${k}')" class="py-2 px-2 rounded-lg text-xs font-extrabold transition truncate ${active ? CHANNEL_STYLE[k].pillActive : 'text-slate-600 hover:bg-slate-200/70'}">${escapeHtml(getChannelShortName(k, this.settings))}</button>`;
+            }).join('')}
+          </div>
+
+          <div id="gm-summary" class="flex flex-wrap gap-1.5">${this.buildGrabManualSummaryHTML()}</div>
+
+          <p class="text-[11px] text-slate-600 leading-relaxed">
+            Masukkan harga jual manual sesuai harga di <b>${escapeHtml(platformLabel)}</b>. Kosongkan kotak untuk kembali memakai harga otomatis.${hasFee ? ` Jika ingin keuntungan dihitung murni <b>Harga − Modal</b> tanpa potongan komisi, ubah <b>Komisi %</b> ${escapeHtml(chShort)} menjadi 0 di menu <b>Atur → Rumus Harga</b>.` : ` Komisi ${escapeHtml(chShort)} saat ini 0%, sehingga keuntungan langsung dihitung <b>Harga Jual − Modal</b>.`}
+          </p>
+
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input type="text" value="${escapeHtml(gm.search)}" oninput="app.grabManual.search=this.value; app.refreshGrabManualListOnly()" placeholder="Cari produk, SKU, konektor..." class="flex-1 px-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500" />
+            <div class="flex gap-1.5">
+              <select onchange="app.grabManual.category=this.value; app.refreshGrabManualListOnly()" class="flex-1 sm:flex-none px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold">
+                ${['Semua', ...CATEGORIES].map(c => `<option value="${c}" ${gm.category === c ? 'selected' : ''}>${c === 'Semua' ? 'Semua Kategori' : c}</option>`).join('')}
+              </select>
+              <select onchange="app.grabManual.modeFilter=this.value; app.refreshGrabManualListOnly()" class="flex-1 sm:flex-none px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold">
+                <option value="all" ${gm.modeFilter === 'all' ? 'selected' : ''}>Semua Status</option>
+                <option value="manual" ${gm.modeFilter === 'manual' ? 'selected' : ''}>Sudah Manual</option>
+                <option value="auto" ${gm.modeFilter === 'auto' ? 'selected' : ''}>Masih Auto</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="gm-list" class="space-y-2.5 max-h-[46vh] overflow-y-auto pr-0.5">${this.buildGrabManualRowsHTML()}</div>
+        </div>`;
+      },
+
+      buildGrabManualRowsHTML() {
+        const gm = this.grabManual;
+        const ch = CHANNEL_KEYS.includes(gm.channel) ? gm.channel : 'toko';
+        const q = String(gm.search || '').trim().toLowerCase();
+        const draft = gm.draft || {};
+        if (!this.products.length) {
+          return `<div class="p-8 text-center text-xs text-slate-400">Belum ada produk di stok. Tambahkan produk dulu di menu Stok.</div>`;
+        }
+        const list = this.products.filter(p => {
+          if (gm.category !== 'Semua' && p.category !== gm.category) return false;
+          const d = draft[p.id] || { toko: '', grab: '', grab2: '', shopee: '' };
+          const isManual = this.parseGrabDraftPrice(d[ch]) > 0;
+          if (gm.modeFilter === 'manual' && !isManual) return false;
+          if (gm.modeFilter === 'auto' && isManual) return false;
+          if (q && !(String(p.name || '').toLowerCase().includes(q) || String(p.sku || '').toLowerCase().includes(q) || String(p.connector || '').toLowerCase().includes(q))) return false;
+          return true;
+        });
+        if (!list.length) {
+          return `<div class="p-8 text-center text-xs text-slate-400">Tidak ada produk yang cocok dengan filter ini.</div>`;
+        }
+        return list.map(p => {
+          const d = draft[p.id] || { toko: '', grab: '', grab2: '', shopee: '' };
+          const rawVal = d[ch] || '';
+          const autoPrice = getAutoPrice(p.cost_price, ch, this.settings);
+          const isManual = this.parseGrabDraftPrice(rawVal) > 0;
+          return `
+            <div class="p-3 rounded-2xl bg-white border border-slate-200 space-y-2">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-extrabold text-slate-900 leading-snug">${escapeHtml(p.name)}</div>
+                  <div class="flex flex-wrap items-center gap-1 mt-0.5">
+                    <span class="text-[9px] font-bold px-1.5 py-0.5 rounded border ${getConnectorBadgeClass(p.connector)}">${escapeHtml(p.connector)}</span>
+                    <span class="text-[10px] font-semibold text-slate-500">${isConsignmentProduct(p) ? 'Setor Sales' : 'Modal'}: <b class="text-slate-800">${formatRp(p.cost_price)}</b></span>
+                    ${getConsignBadgeHTML(p)}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <div class="relative flex-1 sm:w-44">
+                    <input id="gm-inp-${escapeHtml(p.id)}" type="number" min="0" inputmode="numeric" value="${escapeHtml(rawVal)}" data-pid="${escapeHtml(p.id)}" oninput="app.onGrabManualInput(this.dataset.pid, this.value)" placeholder="Auto: ${autoPrice > 0 ? autoPrice : 0}" class="w-full px-3 py-2 text-xs sm:text-sm font-extrabold bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500" />
+                  </div>
+                  <button id="gm-rst-${escapeHtml(p.id)}" type="button" data-pid="${escapeHtml(p.id)}" onclick="app.resetGrabManualRow(this.dataset.pid)" title="Kembalikan ke Harga Otomatis" class="${isManual ? '' : 'hidden'} px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-extrabold">Auto</button>
+                </div>
+              </div>
+              <div id="gm-calc-${escapeHtml(p.id)}">${this.buildGrabManualCalcHTML(p, ch, rawVal)}</div>
+            </div>`;
+        }).join('');
+      },
+
+      refreshGrabManualListOnly() {
+        const el = document.getElementById('gm-list');
+        if (el) el.innerHTML = this.buildGrabManualRowsHTML();
+      },
+
+      refreshGrabManualSaveBtn() {
+        const sum = this.getGrabManualSummary();
+        const btn = document.getElementById('gm-save-btn');
+        if (btn && !btn.disabled) {
+          btn.textContent = `Simpan Harga Manual${sum.changedCount ? ` (${sum.changedCount} diubah)` : ''}`;
+        }
+      },
+
+      onGrabManualInput(pid, val) {
+        const ch = CHANNEL_KEYS.includes(this.grabManual.channel) ? this.grabManual.channel : 'toko';
+        if (!this.grabManual.draft[pid]) this.grabManual.draft[pid] = { toko: '', grab: '', grab2: '', shopee: '' };
+        this.grabManual.draft[pid][ch] = String(val == null ? '' : val);
+        const p = this.products.find(x => x.id === pid);
+        const calcEl = document.getElementById(`gm-calc-${pid}`);
+        const rstEl = document.getElementById(`gm-rst-${pid}`);
+        const sumEl = document.getElementById('gm-summary');
+        if (p && calcEl) calcEl.innerHTML = this.buildGrabManualCalcHTML(p, ch, val);
+        if (rstEl) rstEl.classList.toggle('hidden', !(this.parseGrabDraftPrice(val) > 0));
+        if (sumEl) sumEl.innerHTML = this.buildGrabManualSummaryHTML();
+        this.refreshGrabManualSaveBtn();
+      },
+
+      resetGrabManualRow(pid) {
+        const inp = document.getElementById(`gm-inp-${pid}`);
+        if (inp) inp.value = '';
+        this.onGrabManualInput(pid, '');
+      },
+
+      // Simpan sekaligus perubahan harga manual dari semua channel (Toko, Grab 1, Grab 2, Shopee)
+      async saveGrabManualPrices() {
+        const draft = this.grabManual.draft || {};
+        const nowIso = new Date().toISOString();
+        const changedRows = [];
+        for (const p of this.products) {
+          const d = draft[p.id];
+          if (!d) continue;
+          let changed = false;
+          const patch = {};
+          for (const k of CHANNEL_KEYS) {
+            const field = getCustomPriceField(k);
+            const oldVal = p[field] > 0 ? Math.round(Number(p[field])) : null;
+            const newVal = this.parseGrabDraftPrice(d[k]) || null;
+            if (oldVal !== newVal) changed = true;
+            patch[field] = newVal;
+          }
+          if (changed) {
+            changedRows.push(this.serializeProductRow({
+              ...p,
+              ...patch,
+              updated_at: nowIso
+            }));
+          }
+        }
+        if (!changedRows.length) {
+          this.closeModal();
+          showToast('Tidak ada perubahan harga manual.', 'info');
+          return;
+        }
+        const btn = document.getElementById('gm-save-btn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan...'; }
+        try {
+          if (this.sbClient && this.dbStatus === 'online') {
+            const { error } = await this.sbClient.from('products').upsert(changedRows);
+            if (error) throw error;
+          }
+          for (const row of changedRows) {
+            const idx = this.products.findIndex(x => x.id === row.id);
+            if (idx >= 0) this.products[idx] = row;
+          }
+          this.saveLocalState();
+          this.closeModal();
+          this.render();
+          showToast(`Harga manual berhasil disimpan untuk ${changedRows.length} produk!`, 'success');
+        } catch (err) {
+          showToast(`Gagal menyimpan harga manual: ${err.message || err}`, 'error');
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = `Simpan Harga Manual (${changedRows.length} diubah)`;
+          }
         }
       },
 
@@ -4220,9 +4531,15 @@ end $$;`;
                   </div>
                   ${isGrab ? `
                     <div>
-                      <label class="block text-[10px] font-bold text-slate-600 mb-0.5">Nama Toko ${ch === 'grab' ? 'Grab 1' : 'Grab 2'} (Bebas Diedit)</label>
+                      <div class="flex items-center justify-between gap-2 mb-0.5">
+                        <label class="block text-[10px] font-bold text-slate-600">Nama Toko ${ch === 'grab' ? 'Grab 1' : 'Grab 2'} (Bebas Diedit)</label>
+                        <button type="button" onclick="app.openGrabManualPriceModal('${ch}')" class="text-[10px] font-bold ${ch === 'grab' ? 'text-emerald-700' : 'text-teal-700'} hover:underline whitespace-nowrap">Atur Harga Manual →</button>
+                      </div>
                       <input id="st-${ch}-name" type="text" value="${escapeHtml(ch === 'grab' ? s.grab1Name : s.grab2Name)}" oninput="app.updatePricingSimulation()" class="w-full px-3 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" />
-                    </div>` : ''}
+                    </div>` : `
+                    <div class="flex justify-end">
+                      <button type="button" onclick="app.openGrabManualPriceModal('${ch}')" class="text-[10px] font-bold ${CHANNEL_STYLE[ch].text} hover:underline whitespace-nowrap">Atur Harga Manual →</button>
+                    </div>`}
                   <div class="grid grid-cols-3 gap-2">
                     <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Margin %</label><input id="st-${ch}-margin" type="number" step="0.5" min="0" value="${cfg.marginPct}" oninput="app.updatePricingSimulation()" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
                     <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Komisi %</label><input id="st-${ch}-comm" type="number" step="0.5" min="0" max="85" value="${cfg.commissionPct}" oninput="app.updatePricingSimulation()" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
