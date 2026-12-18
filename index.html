@@ -277,7 +277,8 @@
       DB_CONFIG: 'aksesorisku_supabase_cfg_v2',
       CASHIER: 'aksesorisku_active_cashier_v2',
       SYNC_ACK: 'aksesorisku_sync_ack_v2',
-      DEVICE_MODE: 'aksesorisku_device_mode_v2'
+      DEVICE_MODE: 'aksesorisku_device_mode_v2',
+      GEMINI_KEY: 'aksesorisku_gemini_key_v1'
     };
 
     const CATEGORIES = ['Kabel Data', 'Kepala Charger', 'Headset', 'Lainnya'];
@@ -963,6 +964,306 @@
     }
 
     // =========================================================================
+    // PARSER PINTAR: DETEKSI STOK DARI CHAT WA & HASIL OCR / FOTO
+    // =========================================================================
+    function detectAccessoryCategory(raw) {
+      const s = String(raw || '').toLowerCase();
+      // Cek Headset terlebih dahulu agar "Headset Kabel Type C" tidak masuk Kabel Data
+      if (/\b(headset|headsetnya|hf|handsfree|handfree|earphone|earbuds|earbud|tws|airpods|airpod|hetset|hedset|heset|hs)\b/.test(s)) {
+        return 'Headset';
+      }
+      const hasKabel = /\b(kabel|kbl|cable|k\.data|kd)\b/.test(s);
+      const hasKepala = /\b(kepala|batok|adaptor|adapter|wall\s*charger|travel\s*charger|charger\s*set|set\s*charger|chrg|carger|chager|casan|cas|kc)\b/.test(s);
+      if (hasKepala && (!hasKabel || /\b(set|kepala|batok|adaptor|adapter)\b/.test(s))) {
+        return 'Kepala Charger';
+      }
+      if (!hasKabel && /\bcharger\b/.test(s)) {
+        return 'Kepala Charger';
+      }
+      if (hasKabel || /\b(c\s*[-/]\s*l|c\s*[-/]\s*c|c\s+to\s+l|c\s+to\s+c|aux\s+cable|usb\s+data)\b/.test(s)) {
+        return 'Kabel Data';
+      }
+      return 'Lainnya';
+    }
+
+    function detectAccessoryConnector(raw) {
+      const s = String(raw || '').toLowerCase();
+      // Cek multi/universal dulu, kecuali spesifik kabel C-L / iP
+      if (/\b(3\s*-?\s*in\s*-?\s*1|3in1|4\s*-?\s*in\s*-?\s*1|multi\s*kabel|all\s*type|universal|univ|dual\s*port|2\s*port|3\s*port|3[.,]5\s*mm|aux|jack|tws|bluetooth|bt|wireless)\b/.test(s)) {
+        return 'Universal';
+      }
+      // Cek C-L / Lightning / iP / iOS sebelum Type C agar "C-L" tidak salah masuk Type C
+      if (/\b(c\s*[-/]\s*l|c\s+to\s+l|c\s*[-/]\s*lightning|type[\s-]*c\s*(?:-|\/|to)\s*l(?:ightning)?|type[\s-]*l|lightning|lightining|lighning|ios|iphone|ipad|ip)\b/.test(s)) {
+        return 'Type L / iOS';
+      }
+      if (/\b(micro|micro[\s-]*usb|v8|m[\s-]*usb|type[\s-]*m(?:icro)?)\b/.test(s)) {
+        return 'Type Micro';
+      }
+      if (/\b(type[\s-]*c|typec|usb[\s-]*c|usbc|c\s*[-/]\s*c|c\s+to\s+c|tc|port[\s-]*c|pd\s*\d{2,3}\s*w|\d{2,3}\s*w\s*pd)\b/.test(s)) {
+        return 'Type C';
+      }
+      if (/(?:kabel|kbl|charger|kepala|batok|headset|hf)\s+(?:\w+\s+)?c(?:\b|$)/i.test(s)) {
+        return 'Type C';
+      }
+      return 'Universal';
+    }
+
+    function parseIndonesianPrice(numStr, unitStr) {
+      const u = String(unitStr || '').toLowerCase().trim();
+      let clean = String(numStr || '').trim().replace(/\s+/g, '');
+      if (!clean) return 0;
+      if (u === 'jt' || u === 'juta') {
+        const val = parseFloat(clean.replace(/\./g, '').replace(',', '.'));
+        return isNaN(val) ? 0 : Math.round(val * 1000000);
+      }
+      if (u === 'rb' || u === 'ribu' || u === 'k') {
+        // Format seperti 12.5rb atau 12,5k -> 12500
+        if (/^\d+[.,]\d{1,2}$/.test(clean)) {
+          const val = parseFloat(clean.replace(',', '.'));
+          return isNaN(val) ? 0 : Math.round(val * 1000);
+        }
+        const val = parseFloat(clean.replace(/[.,]/g, ''));
+        return isNaN(val) ? 0 : Math.round(val * 1000);
+      }
+      // Tanpa sufiks rb/k: buang titik/koma ribuan
+      const val = parseInt(clean.replace(/[.,]/g, ''), 10);
+      return isNaN(val) ? 0 : val;
+    }
+
+    function isNoiseWaLine(line) {
+      const s = String(line || '').trim().toLowerCase();
+      if (!s || s.length < 2) return true;
+      if (/^[\-=*_~•·.\s:/]+$/.test(s)) return true;
+      if (/^(assalam|wa'?alaikum|halo|hai|selamat|pagi|siang|sore|malam|bos|gan|kak|min|bang|mas|mbak|permisi|order|pesanan|list\s+stok|stok\s+masuk|barang\s+masuk|kiriman|nota|faktur|invoice|tanggal|tgl|hari|no\.?\s*nota|total|subtotal|grand\s*total|ongkir|diskon|transfer|tf\b|bca|bri|mandiri|bni|dana|ovo|gopay|qris|terima\s*kasih|makasih|thanks|ready|diantar|dikirim|selesai)/.test(s)) {
+        // Kecuali baris benar-benar memuat jumlah barang aksesoris yang jelas
+        if (/\b(kabel|kbl|headset|hf|charger|kepala|batok|adaptor|tws)\b/.test(s) && /\d/.test(s)) return false;
+        return true;
+      }
+      if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}$/.test(s)) return true;
+      if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(s)) return true;
+      return false;
+    }
+
+    function parseConsignmentHeader(line) {
+      const s = String(line || '').trim();
+      const m = s.match(/^(?:titip(?:an)?(?:\s+jual)?|konsinyasi|sales)\s*(?:dari|sales|:|-)?\s*([a-zA-Z0-9\s._-]{2,30})\s*:?\s*$/i);
+      if (!m) return null;
+      const name = m[1].replace(/\s*(masuk|baru|hari ini)$/i, '').trim();
+      return name ? { name } : null;
+    }
+
+    function tokenizeAccessory(str) {
+      const expanded = String(str || '').toLowerCase()
+        .replace(/c\s*[-/]\s*l\b/g, ' c lightning ios ')
+        .replace(/c\s+to\s+l\b/g, ' c lightning ios ')
+        .replace(/\bip\b/g, ' iphone ios ')
+        .replace(/\bkbl\b/g, ' kabel ')
+        .replace(/\bhf\b/g, ' headset ')
+        .replace(/\btc\b/g, ' type c ')
+        .replace(/\bv8\b/g, ' micro ')
+        .replace(/\bbt\b/g, ' bluetooth ')
+        .replace(/\bpd\b/g, ' pd ')
+        .replace(/[^a-z0-9]+/g, ' ');
+      const stop = new Set(['data', 'dan', 'yang', 'untuk', 'to', 'pcs', 'pc', 'bh', 'bj', 'unit', 'set', 'usb', 'type', 'tipe', 'kabel', 'kepala', 'charger', 'headset', 'ori', 'original', 'baru']);
+      return Array.from(new Set(expanded.split(/\s+/).filter(t => t && t.length >= 1 && !stop.has(t))));
+    }
+
+    function matchExistingProduct(parsed, products) {
+      if (!Array.isArray(products) || !products.length) return { product: null, score: 0 };
+      const pNameLow = String(parsed.name || '').toLowerCase().trim();
+      const pTokens = tokenizeAccessory(parsed.name);
+      let best = null;
+      let bestScore = 0;
+
+      for (const prod of products) {
+        const prodLow = String(prod.name || '').toLowerCase().trim();
+        let score = 0;
+
+        if (prodLow === pNameLow) {
+          return { product: prod, score: 100 };
+        }
+        if (prod.sku && pNameLow.includes(String(prod.sku).toLowerCase())) {
+          score += 55;
+        }
+        if (prod.category === parsed.category) score += 22;
+        if (prod.connector === parsed.connector) score += 24;
+        else if (parsed.connector !== 'Universal' && prod.connector !== 'Universal') {
+          // Penalti tegas agar konektor berbeda (mis. C-L vs Type C) tidak salah gabung
+          score -= 38;
+        }
+
+        const prodTokens = tokenizeAccessory(prod.name);
+        if (pTokens.length && prodTokens.length) {
+          const hit = pTokens.filter(t => prodTokens.includes(t)).length;
+          const ratio = hit / Math.max(1, Math.min(pTokens.length, prodTokens.length));
+          const coverage = hit / Math.max(1, Math.max(pTokens.length, prodTokens.length));
+          score += Math.round((ratio * 34) + (coverage * 18));
+        }
+
+        if (prodLow.length >= 5 && pNameLow.length >= 5 && (prodLow.includes(pNameLow) || pNameLow.includes(prodLow))) {
+          score += 18;
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = prod;
+        }
+      }
+      return { product: best, score: bestScore };
+    }
+
+    function parseSingleStockLine(rawLine, defaultConsign = false, defaultConsignor = '') {
+      let line = String(rawLine || '').trim();
+      if (!line) return null;
+
+      // Cek apakah baris diawali info titip jual inline: "Titip Budi: Kabel C 3pcs"
+      let isConsignment = Boolean(defaultConsign);
+      let consignorName = isConsignment ? String(defaultConsignor || '').trim() : '';
+      const inlineConsign = line.match(/^(?:titip(?:an)?(?:\s+jual)?|konsinyasi)\s*(?:sales\s+)?([a-zA-Z0-9 ._-]{2,22}?)\s*[:\-]\s*(.+)$/i);
+      if (inlineConsign) {
+        isConsignment = true;
+        consignorName = inlineConsign[1].trim();
+        line = inlineConsign[2].trim();
+      }
+
+      // Hapus bullet / penomoran / centang di awal baris WA
+      line = line.replace(/^(?:[\-*•·▪▸✅☑✓☐]\s*|\[\s*\]\s*|\d{1,2}\s*[.)]\s+)/, '').trim();
+      if (isNoiseWaLine(line)) return null;
+
+      let working = line;
+      let unitCost = 0;
+      let qty = 0;
+
+      // 1. Ekstrak harga modal / satuan terlebih dulu supaya tidak tertukar dengan qty
+      const pricePatterns = [
+        /@\s*(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?(?:\s*\/\s*(?:pcs|pc|bj|bh|unit))?\b/i,
+        /(?:harga|hrg|modal|setor|satuan)\s*[:=]?\s*(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?\b/i,
+        /\brp\.?\s*(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?(?:\s*\/\s*(?:pcs|pc|bj|bh|unit))?\b/i,
+        /\b(\d+(?:[.,]\d+)?)\s*(rb|ribu|jt|juta)(?:\s*\/\s*(?:pcs|pc|bj|bh|unit))?\b/i,
+        /\b(\d{2,3}(?:[.,]\d{1,2})?)\s*(k)(?:\s*\/\s*(?:pcs|pc|bj|bh|unit))?\b/i
+      ];
+      for (const rx of pricePatterns) {
+        const m = working.match(rx);
+        if (m) {
+          const val = parseIndonesianPrice(m[1], m[2]);
+          if (val >= 500) {
+            unitCost = val;
+            working = working.replace(m[0], ' ');
+            break;
+          }
+        }
+      }
+
+      // 2. Ekstrak jumlah (Qty)
+      const lsnMatch = working.match(/(?:^|[\s,(=\-])(\d{1,3})\s*(?:lsn|lusin)\b/i);
+      if (lsnMatch) {
+        qty = Number(lsnMatch[1]) * 12;
+        working = working.replace(lsnMatch[0], ' ');
+      }
+      if (!qty) {
+        const lblQty = working.match(/\b(?:qty|jml|jumlah)\s*[:=]?\s*(\d{1,4})\b/i);
+        if (lblQty) {
+          qty = Number(lblQty[1]);
+          working = working.replace(lblQty[0], ' ');
+        }
+      }
+      if (!qty) {
+        const unitQty = working.match(/(?:^|[\s,(=\-])(\d{1,4})\s*(?:pcs|pc|pcc|pcss|ps|buah|bh|biji|bj|unit|set|pak|pack|bks|bungkus|box|dus|dos|btg|batang)\b/i);
+        if (unitQty) {
+          qty = Number(unitQty[1]);
+          working = working.replace(unitQty[0], ' ');
+        }
+      }
+      if (!qty) {
+        const xAfter = working.match(/(?:^|[\s,(=\-])(\d{1,4})\s*x(?:\b|$)/i);
+        if (xAfter) {
+          qty = Number(xAfter[1]);
+          working = working.replace(xAfter[0], ' ');
+        }
+      }
+      if (!qty) {
+        const xBefore = working.match(/(?:^|[\s,(=\-])x\s*(\d{1,4})(?:\b|$)/i);
+        if (xBefore) {
+          qty = Number(xBefore[1]);
+          working = working.replace(xBefore[0], ' ');
+        }
+      }
+      // Prioritas terakhir: angka polos di paling akhir (pastikan bukan PD 20, iPhone 14, dll.)
+      if (!qty) {
+        const trail = working.match(/^(.*?\S)[\s\-:=]+(\d{1,3})\s*$/);
+        if (trail) {
+          const prevWord = (trail[1].trim().split(/\s+/).pop() || '').toLowerCase();
+          const isModelWord = /^(pd|qc|usb|type|tipe|iphone|ip|ipad|seri|ser|no|versi|gen|port|in|to|note|redmi|samsung|oppo|vivo|realme|xiaomi|galaxy|a|s|m|r)$/.test(prevWord);
+          if (!isModelWord && Number(trail[2]) > 0) {
+            qty = Number(trail[2]);
+            working = trail[1];
+          }
+        }
+      }
+
+      // 3. Bersihkan nama produk
+      const cleanName = working
+        .replace(/\(\s*\)/g, '')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/^[\s\-:,;./=]+|[\s\-:,;./=]+$/g, '')
+        .trim();
+
+      if (!cleanName || cleanName.length < 2) return null;
+      if (/^\d+$/.test(cleanName)) return null;
+
+      return {
+        raw: rawLine,
+        name: cleanName,
+        category: detectAccessoryCategory(cleanName),
+        connector: detectAccessoryConnector(cleanName),
+        qty: qty > 0 ? Math.round(qty) : 1,
+        unitCost: unitCost > 0 ? Math.round(unitCost) : 0,
+        isConsignment,
+        consignorName
+      };
+    }
+
+    function parseStockTextLines(rawText, products, defaultConsign = false, defaultConsignor = '') {
+      const lines = String(rawText || '').split(/\r?\n/);
+      let curConsign = Boolean(defaultConsign);
+      let curConsignor = curConsign ? String(defaultConsignor || '').trim() : '';
+      const results = [];
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+
+        const hdr = parseConsignmentHeader(trimmed);
+        if (hdr) {
+          curConsign = true;
+          curConsignor = hdr.name;
+          continue;
+        }
+
+        const parsed = parseSingleStockLine(trimmed, curConsign, curConsignor);
+        if (!parsed) continue;
+
+        const match = matchExistingProduct(parsed, products);
+        const autoRestock = Boolean(match.product && match.score >= 70);
+        results.push({
+          included: true,
+          action: autoRestock ? 'restock' : 'create',
+          productId: autoRestock ? match.product.id : '',
+          suggestedId: match.product && match.score >= 45 ? match.product.id : '',
+          matchScore: match.score,
+          name: parsed.name,
+          category: autoRestock ? match.product.category : parsed.category,
+          connector: autoRestock ? match.product.connector : parsed.connector,
+          qty: parsed.qty,
+          unitCost: parsed.unitCost > 0 ? parsed.unitCost : (autoRestock ? (Number(match.product.cost_price) || 0) : 0),
+          isConsignment: parsed.isConsignment || (autoRestock ? isConsignmentProduct(match.product) : false),
+          consignorName: parsed.consignorName || (autoRestock ? (match.product.consignor_name || '') : '')
+        });
+      }
+      return results;
+    }
+
+    // =========================================================================
     // OBJEK UTAMA APLIKASI
     // =========================================================================
     const app = {
@@ -1005,6 +1306,22 @@
       _hashConfigApplied: false,
       _bleDevice: null,
       _bleChar: null,
+
+      smartImport: {
+        tab: 'wa', // 'wa' | 'photo'
+        rawText: '',
+        photoDataUrl: '',
+        photoBase64: '',
+        photoMime: 'image/jpeg',
+        scanning: false,
+        scanStatus: '',
+        defaultConsign: false,
+        defaultConsignor: '',
+        costMode: 'average',
+        rows: [],
+        lastError: ''
+      },
+      _tesseractPromise: null,
 
       // -----------------------------------------------------------------------
       // HELPER MODE KASIR VS OWNER
@@ -2017,10 +2334,14 @@
           </div>` : ''}
 
           <!-- Aksi Cepat -->
-          <div class="grid grid-cols-2 ${locked ? 'sm:grid-cols-3' : 'sm:grid-cols-4'} gap-2.5">
+          <div class="grid grid-cols-2 ${locked ? 'sm:grid-cols-4' : 'sm:grid-cols-3 lg:grid-cols-5'} gap-2.5">
             <button type="button" onclick="app.navigate('pos')" class="p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 text-left transition shadow-sm">
               <div class="text-xs font-bold text-indigo-700">+ Penjualan Kasir</div>
               <div class="text-[11px] text-slate-500 mt-0.5">Toko, Grab 1/2, Shopee</div>
+            </button>
+            <button type="button" onclick="app.openSmartImportModal()" class="col-span-2 sm:col-span-1 p-3.5 rounded-2xl bg-gradient-to-br from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white text-left transition shadow-sm">
+              <div class="text-xs font-extrabold">✨ Scan WA / Foto</div>
+              <div class="text-[11px] text-violet-100 mt-0.5">Deteksi &amp; kategorikan stok</div>
             </button>
             <button type="button" onclick="app.openRestockModal()" class="p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-emerald-300 hover:bg-emerald-50/40 text-left transition shadow-sm">
               <div class="text-xs font-bold text-emerald-700">+ Restok / Titip</div>
@@ -2532,6 +2853,7 @@
             <div class="flex flex-col sm:flex-row gap-2.5">
               <input type="text" value="${escapeHtml(this.invFilter.search)}" oninput="app.invFilter.search=this.value; app.renderInventoryListsOnly()" placeholder="Cari aksesoris HP, SKU, atau nama sales..." class="flex-1 px-3.5 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               <div class="flex flex-wrap gap-2">
+                <button type="button" onclick="app.openSmartImportModal()" class="flex-1 sm:flex-none px-3 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-sm transition">✨ Scan WA / Foto</button>
                 ${this.shouldHideProfit() ? '' : `
                   <button type="button" onclick="app.openConsignmentModal()" class="flex-1 sm:flex-none px-3 py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-700 text-white text-xs font-bold shadow-sm transition">
                     Titip Jual${consignSum.totalOwed > 0 ? ' (!)' : ''}
@@ -3378,6 +3700,29 @@
             </div>
             <pre class="bg-slate-900 text-emerald-300 rounded-xl p-3.5 text-[11px] overflow-x-auto max-h-60 leading-relaxed font-mono">${escapeHtml(sqlText)}</pre>
           </div>
+
+          <!-- AI Scan Foto (Opsional, Lokal di HP Ini) -->
+          <div class="bg-white rounded-2xl p-4 sm:p-6 border border-slate-200 shadow-sm space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-extrabold text-slate-900">4. AI Scan Foto Nota / WA (Opsional)</h3>
+                <p class="text-[11px] text-slate-500 mt-0.5">Deteksi <b>Chat WA</b> &amp; <b>OCR Screenshot/Nota Cetak</b> sudah gratis tanpa key. Tambahkan Gemini API Key hanya jika ingin akurasi tinggi untuk <b>tulisan tangan</b>.</p>
+              </div>
+              <span class="text-[10px] font-bold px-2.5 py-1 rounded-full border ${this.getGeminiApiKey() ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'}">
+                ${this.getGeminiApiKey() ? '● AI Siap di HP Ini' : '● Mode OCR Gratis'}
+              </span>
+            </div>
+            <div class="flex flex-col sm:flex-row gap-2">
+              <input id="set-gemini-key" type="password" value="${escapeHtml(this.getGeminiApiKey())}" placeholder="AIza... (Gemini API Key — tersimpan lokal saja)" class="flex-1 px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl font-mono" />
+              <div class="flex gap-2">
+                <button type="button" onclick="app.saveGeminiKeyFromInput('set-gemini-key')" class="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold">Simpan Key</button>
+                ${this.getGeminiApiKey() ? `<button type="button" onclick="app.clearGeminiKey()" class="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold">Hapus</button>` : ''}
+              </div>
+            </div>
+            <p class="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 p-2.5 rounded-xl leading-snug">
+              🔒 Key ini disimpan <b>hanya di browser HP ini</b> (tidak dikirim ke Supabase &amp; tidak ikut ke GitHub). Dapatkan key gratis di Google AI Studio jika diperlukan.
+            </p>
+          </div>
         </div>`;
       },
 
@@ -3396,8 +3741,13 @@
       // -----------------------------------------------------------------------
       // MODAL UTILITY & KONFIRMASI
       // -----------------------------------------------------------------------
-      openModal(title, bodyHTML, footerHTML = '') {
+      openModal(title, bodyHTML, footerHTML = '', maxWidthClass = 'sm:max-w-xl') {
         const ov = document.getElementById('modal-overlay');
+        const dlg = document.getElementById('modal-dialog');
+        if (dlg) {
+          dlg.classList.remove('sm:max-w-xl', 'sm:max-w-2xl', 'sm:max-w-3xl');
+          dlg.classList.add(maxWidthClass || 'sm:max-w-xl');
+        }
         document.getElementById('modal-title').textContent = title;
         document.getElementById('modal-body').innerHTML = bodyHTML;
         document.getElementById('modal-footer').innerHTML = footerHTML;
@@ -4254,6 +4604,841 @@
           'Terima kasih atas kerja samanya!'
         ];
         copyText(lines.join('\n'), `Rekap titip jual ${name} disalin! Siap kirim ke WhatsApp.`);
+      },
+
+      // -----------------------------------------------------------------------
+      // SMART IMPORT: DETEKSI STOK DARI CHAT WA & FOTO (OCR / GEMINI AI)
+      // -----------------------------------------------------------------------
+      getGeminiApiKey() {
+        return String(safeStorageGet(STORAGE_KEYS.GEMINI_KEY) || '').trim();
+      },
+
+      saveGeminiKeyFromInput(inputId) {
+        const el = document.getElementById(inputId);
+        const val = el ? el.value.trim() : '';
+        if (!val) {
+          showToast('Tempel Gemini API Key terlebih dahulu.', 'warning');
+          return;
+        }
+        safeStorageSet(STORAGE_KEYS.GEMINI_KEY, val);
+        showToast('Gemini API Key disimpan lokal di HP ini (aman, tidak di-upload ke GitHub).', 'success');
+        if (this.view === 'settings') this.render();
+        this.refreshSmartImportModalBody();
+      },
+
+      clearGeminiKey() {
+        safeStorageSet(STORAGE_KEYS.GEMINI_KEY, '');
+        showToast('Gemini API Key dihapus dari perangkat ini.', 'info');
+        if (this.view === 'settings') this.render();
+        this.refreshSmartImportModalBody();
+      },
+
+      openSmartImportModal(defaultTab = '') {
+        if (defaultTab === 'wa' || defaultTab === 'photo') {
+          this.smartImport.tab = defaultTab;
+        }
+        this.smartImport.scanning = false;
+        this.smartImport.lastError = '';
+        this.openModal(
+          '✨ Tambah Stok dari Chat WA & Foto',
+          `<div id="smart-import-body">${this.buildSmartImportModalHTML()}</div>`,
+          this.buildSmartImportFooterHTML(),
+          'sm:max-w-3xl'
+        );
+      },
+
+      refreshSmartImportModalBody() {
+        const body = document.getElementById('smart-import-body');
+        if (body) body.innerHTML = this.buildSmartImportModalHTML();
+        const foot = document.getElementById('modal-footer');
+        if (foot && document.getElementById('smart-import-body')) {
+          foot.innerHTML = this.buildSmartImportFooterHTML();
+        }
+      },
+
+      buildSmartImportFooterHTML() {
+        const included = this.smartImport.rows.filter(r => r.included && Number(r.qty) > 0);
+        const totalQty = included.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+        const disabled = !included.length || this.smartImport.scanning;
+        return `
+          <button type="button" onclick="app.closeModal()" class="px-3.5 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold">Tutup</button>
+          <button type="button" ${disabled ? 'disabled' : ''} onclick="app.saveSmartImportBatch()" class="px-4 py-2 rounded-xl text-xs font-extrabold text-white shadow-sm transition ${disabled ? 'bg-slate-300 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-700'}">
+            ✓ Masukkan ke Stok (${included.length} item · +${totalQty} pcs)
+          </button>`;
+      },
+
+      setSmartImportTab(tab) {
+        this.smartImport.tab = tab === 'photo' ? 'photo' : 'wa';
+        this.smartImport.lastError = '';
+        this.refreshSmartImportModalBody();
+      },
+
+      fillSmartWaExample() {
+        this.smartImport.rawText = [
+          'Kabel iP (putih) C-L 3pcs',
+          'Kepala Charger PD 20W Type C 5pcs @25rb',
+          'Headset Stereo Micro V8 4x 11000',
+          'Titip Sales Budi:',
+          'Kabel Gaming C 2pcs @19rb'
+        ].join('\n');
+        this.runSmartWaParse();
+      },
+
+      updateSmartDefaults(field, value) {
+        if (field === 'rawText') this.smartImport.rawText = value;
+        else if (field === 'defaultConsign') {
+          this.smartImport.defaultConsign = Boolean(value);
+          this.refreshSmartImportModalBody();
+        } else if (field === 'defaultConsignor') this.smartImport.defaultConsignor = value;
+        else if (field === 'costMode') this.smartImport.costMode = value;
+      },
+
+      runSmartWaParse() {
+        const textEl = document.getElementById('si-wa-text');
+        if (textEl) this.smartImport.rawText = textEl.value;
+        const txt = (this.smartImport.rawText || '').trim();
+        if (!txt) {
+          showToast('Tempel teks chat WA terlebih dahulu atau klik "Coba Contoh".', 'warning');
+          return;
+        }
+        const parsed = parseStockTextLines(txt, this.products, this.smartImport.defaultConsign, this.smartImport.defaultConsignor);
+        if (!parsed.length) {
+          this.smartImport.lastError = 'Belum ada baris barang yang terdeteksi. Coba format sederhana seperti: Kabel iP (putih) C-L 3pcs';
+          this.refreshSmartImportModalBody();
+          return;
+        }
+        const locked = this.isCashierLocked();
+        if (locked) {
+          parsed.forEach(r => {
+            if (r.action === 'create' && r.suggestedId) {
+              r.action = 'restock';
+              r.productId = r.suggestedId;
+            } else if (r.action === 'create') {
+              r.included = false;
+            }
+          });
+        }
+        this.smartImport.rows = parsed;
+        this.smartImport.lastError = '';
+        this.refreshSmartImportModalBody();
+        showToast(`${parsed.length} item berhasil dideteksi & dikelompokkan otomatis!`, 'success');
+      },
+
+      async handleSmartPhotoSelected(inputEl) {
+        const file = inputEl && inputEl.files && inputEl.files[0];
+        if (!file) return;
+        try {
+          const compressed = await this.compressImageFile(file, 1280, 0.82);
+          this.smartImport.photoDataUrl = compressed.dataUrl;
+          this.smartImport.photoBase64 = compressed.base64;
+          this.smartImport.photoMime = compressed.mimeType;
+          this.smartImport.lastError = '';
+          this.refreshSmartImportModalBody();
+          showToast('Foto siap dipindai! Pilih tombol Scan AI atau Scan Gratis (OCR).', 'info');
+        } catch (err) {
+          showToast('Gagal membaca foto: ' + err.message, 'error');
+        } finally {
+          if (inputEl) inputEl.value = '';
+        }
+      },
+
+      compressImageFile(file, maxDim = 1280, quality = 0.82) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error('File gambar tidak dapat dibaca.'));
+          reader.onload = () => {
+            const img = new Image();
+            img.onerror = () => reject(new Error('Format gambar tidak didukung.'));
+            img.onload = () => {
+              let w = img.width || 1;
+              let h = img.height || 1;
+              if (w > maxDim || h > maxDim) {
+                const ratio = Math.min(maxDim / w, maxDim / h);
+                w = Math.max(1, Math.round(w * ratio));
+                h = Math.max(1, Math.round(h * ratio));
+              }
+              const canvas = document.createElement('canvas');
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext('2d');
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, w, h);
+              ctx.drawImage(img, 0, 0, w, h);
+              const dataUrl = canvas.toDataURL('image/jpeg', quality);
+              const base64 = dataUrl.split(',')[1] || '';
+              resolve({ dataUrl, mimeType: 'image/jpeg', base64 });
+            };
+            img.src = reader.result;
+          };
+          reader.readAsDataURL(file);
+        });
+      },
+
+      loadTesseractLib() {
+        if (window.Tesseract && typeof window.Tesseract.recognize === 'function') {
+          return Promise.resolve(window.Tesseract);
+        }
+        if (this._tesseractPromise) return this._tesseractPromise;
+        this._tesseractPromise = new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+          s.async = true;
+          s.onload = () => {
+            if (window.Tesseract) resolve(window.Tesseract);
+            else reject(new Error('Library OCR gagal dimuat.'));
+          };
+          s.onerror = () => {
+            this._tesseractPromise = null;
+            reject(new Error('Gagal mengunduh OCR dari internet. Cek koneksi HP Anda.'));
+          };
+          document.head.appendChild(s);
+        });
+        return this._tesseractPromise;
+      },
+
+      async scanPhotoWithOcr() {
+        if (!this.smartImport.photoDataUrl) {
+          showToast('Pilih atau ambil foto terlebih dahulu.', 'warning');
+          return;
+        }
+        this.smartImport.scanning = true;
+        this.smartImport.lastError = '';
+        this.smartImport.scanStatus = 'Memuat mesin OCR gratis di browser...';
+        this.refreshSmartImportModalBody();
+
+        try {
+          const T = await this.loadTesseractLib();
+          const logger = (m) => {
+            if (m && m.status) {
+              const pct = typeof m.progress === 'number' ? ` ${Math.round(m.progress * 100)}%` : '';
+              this.smartImport.scanStatus = `Membaca teks foto (${m.status})${pct}`;
+              const stEl = document.getElementById('si-scan-status');
+              if (stEl) stEl.textContent = this.smartImport.scanStatus;
+            }
+          };
+          let result;
+          try {
+            result = await T.recognize(this.smartImport.photoDataUrl, 'ind+eng', { logger });
+          } catch (langErr) {
+            result = await T.recognize(this.smartImport.photoDataUrl, 'eng', { logger });
+          }
+          const text = (result && result.data && result.data.text ? result.data.text : '').trim();
+          this.smartImport.rawText = text;
+          this.smartImport.scanning = false;
+          this.smartImport.scanStatus = '';
+          if (!text) {
+            this.smartImport.lastError = 'Teks pada foto tidak terbaca. Pastikan foto cukup terang, fokus, dan tidak miring (atau gunakan Scan AI Gemini untuk tulisan tangan).';
+            this.refreshSmartImportModalBody();
+            return;
+          }
+          const parsed = parseStockTextLines(text, this.products, this.smartImport.defaultConsign, this.smartImport.defaultConsignor);
+          if (this.isCashierLocked()) {
+            parsed.forEach(r => {
+              if (r.action === 'create' && r.suggestedId) { r.action = 'restock'; r.productId = r.suggestedId; }
+              else if (r.action === 'create') r.included = false;
+            });
+          }
+          this.smartImport.rows = parsed;
+          if (!parsed.length) {
+            this.smartImport.lastError = 'Teks berhasil dibaca, tetapi format barang belum cocok otomatis. Rapikan teks hasil OCR di kotak bawah lalu tekan "Deteksi Ulang".';
+          } else {
+            showToast(`Berhasil membaca & mengelompokkan ${parsed.length} item dari foto!`, 'success');
+          }
+          this.refreshSmartImportModalBody();
+        } catch (err) {
+          this.smartImport.scanning = false;
+          this.smartImport.scanStatus = '';
+          this.smartImport.lastError = 'OCR gagal: ' + (err.message || err);
+          this.refreshSmartImportModalBody();
+        }
+      },
+
+      async scanPhotoWithGemini() {
+        if (!this.smartImport.photoBase64) {
+          showToast('Pilih atau ambil foto terlebih dahulu.', 'warning');
+          return;
+        }
+        const apiKey = this.getGeminiApiKey();
+        this.smartImport.scanning = true;
+        this.smartImport.lastError = '';
+        this.smartImport.scanStatus = 'Menganalisis foto dengan AI Gemini Vision...';
+        this.refreshSmartImportModalBody();
+
+        const promptText = [
+          'Ekstrak seluruh daftar penambahan stok aksesoris HP dari foto ini (bisa screenshot WhatsApp, nota tulis tangan, faktur cetak, atau daftar barang).',
+          'Aturan kategori (WAJIB salah satu): "Kabel Data", "Kepala Charger", "Headset", "Lainnya".',
+          'Aturan konektor (WAJIB salah satu): "Type C", "Type Micro", "Type L / iOS", "Universal".',
+          'Panduan pemetaan:',
+          '- C-L, C to L, iP, iPhone, iPad, Lightning, iOS -> connector: "Type L / iOS".',
+          '- Micro, Micro USB, V8 -> connector: "Type Micro".',
+          '- Type C, USB-C, C-C, TC, PD 20W -> connector: "Type C".',
+          '- 3-in-1, 3.5mm, Aux, TWS, Bluetooth, Dual Port -> connector: "Universal".',
+          '- Contoh: "Kabel iP (putih) C-L 3pcs" -> name: "Kabel iP (putih) C-L", category: "Kabel Data", connector: "Type L / iOS", qty: 3, unit_cost: 0.',
+          '- Jika tertulis harga satuan/modal (contoh @15rb, Rp 15.000, 15k), isi unit_cost dalam Rupiah penuh; jika tidak ada, isi 0.',
+          '- Jika ada tulisan titip jual / konsinyasi / sales [nama], isi is_consignment: true dan consignor_name.',
+          '- Abaikan salam, tanggal, ongkir, nomor rekening, dan total harga.'
+        ].join('\n');
+
+        const payload = {
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: promptText },
+              { inlineData: { mimeType: this.smartImport.photoMime || 'image/jpeg', data: this.smartImport.photoBase64 } }
+            ]
+          }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: {
+                raw_text: { type: 'STRING' },
+                items: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      name: { type: 'STRING' },
+                      category: { type: 'STRING', enum: CATEGORIES },
+                      connector: { type: 'STRING', enum: CONNECTORS },
+                      qty: { type: 'INTEGER' },
+                      unit_cost: { type: 'NUMBER' },
+                      is_consignment: { type: 'BOOLEAN' },
+                      consignor_name: { type: 'STRING' }
+                    },
+                    required: ['name', 'category', 'connector', 'qty']
+                  }
+                }
+              },
+              required: ['items']
+            }
+          }
+        };
+
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(apiKey)}`;
+        let lastErr = null;
+        try {
+          let resData = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const resp = await fetch(apiUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (resp.ok) {
+              resData = await resp.json();
+              break;
+            }
+            if ((resp.status === 429 || resp.status === 503) && attempt < 2) {
+              await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+              continue;
+            }
+            let errBody = '';
+            try { errBody = await resp.text(); } catch (e) {}
+            const keyHint = (resp.status === 400 || resp.status === 403) && !apiKey
+              ? 'Belum ada Gemini API Key di perangkat ini. Masukkan key gratis Anda atau gunakan tombol "Scan Gratis (OCR Browser)".'
+              : `AI Error (${resp.status})${errBody ? ': ' + errBody.slice(0, 140) : ''}`;
+            throw new Error(keyHint);
+          }
+
+          const jsonText = resData && resData.candidates && resData.candidates[0] &&
+                           resData.candidates[0].content && resData.candidates[0].content.parts &&
+                           resData.candidates[0].content.parts[0] ? resData.candidates[0].content.parts[0].text : '';
+          if (!jsonText) throw new Error('Respons AI kosong. Coba foto ulang atau pakai tombol Scan Gratis (OCR).');
+          const parsedJson = JSON.parse(jsonText);
+          this.smartImport.rawText = parsedJson.raw_text || '';
+          const locked = this.isCashierLocked();
+
+          const mapped = (parsedJson.items || []).map(it => {
+            const cleanName = String(it.name || '').trim();
+            if (!cleanName) return null;
+            const cat = CATEGORIES.includes(it.category) ? it.category : detectAccessoryCategory(cleanName);
+            const con = CONNECTORS.includes(it.connector) ? it.connector : detectAccessoryConnector(cleanName);
+            const qty = Math.max(1, Math.round(Number(it.qty) || 1));
+            const cost = Math.max(0, Math.round(Number(it.unit_cost) || 0));
+            const isConsign = Boolean(it.is_consignment || this.smartImport.defaultConsign);
+            const consignor = isConsign ? String(it.consignor_name || this.smartImport.defaultConsignor || '').trim() : '';
+            const match = matchExistingProduct({ name: cleanName, category: cat, connector: con }, this.products);
+            const autoRestock = Boolean(match.product && match.score >= 70);
+            return {
+              included: !(locked && !autoRestock && !(match.product && match.score >= 45)),
+              action: autoRestock ? 'restock' : (locked && match.product && match.score >= 45 ? 'restock' : 'create'),
+              productId: autoRestock ? match.product.id : (locked && match.product && match.score >= 45 ? match.product.id : ''),
+              suggestedId: match.product && match.score >= 45 ? match.product.id : '',
+              matchScore: match.score,
+              name: cleanName,
+              category: autoRestock ? match.product.category : cat,
+              connector: autoRestock ? match.product.connector : con,
+              qty,
+              unitCost: cost > 0 ? cost : (autoRestock ? (Number(match.product.cost_price) || 0) : 0),
+              isConsignment: isConsign || (autoRestock ? isConsignmentProduct(match.product) : false),
+              consignorName: consignor || (autoRestock ? (match.product.consignor_name || '') : '')
+            };
+          }).filter(Boolean);
+
+          this.smartImport.scanning = false;
+          this.smartImport.scanStatus = '';
+          this.smartImport.rows = mapped;
+          if (!mapped.length) {
+            this.smartImport.lastError = 'Tidak ada barang aksesoris yang ditemukan di foto tersebut.';
+          } else {
+            showToast(`AI berhasil mendeteksi ${mapped.length} item & kategorinya!`, 'success');
+          }
+          this.refreshSmartImportModalBody();
+        } catch (err) {
+          lastErr = err;
+          this.smartImport.scanning = false;
+          this.smartImport.scanStatus = '';
+          this.smartImport.lastError = (lastErr && lastErr.message) ? lastErr.message : 'Scan AI gagal.';
+          this.refreshSmartImportModalBody();
+        }
+      },
+
+      addBlankSmartRow() {
+        const locked = this.isCashierLocked();
+        const firstProd = this.products[0];
+        this.smartImport.rows.push({
+          included: true,
+          action: locked && firstProd ? 'restock' : 'create',
+          productId: locked && firstProd ? firstProd.id : '',
+          suggestedId: '',
+          matchScore: 0,
+          name: locked && firstProd ? firstProd.name : '',
+          category: locked && firstProd ? firstProd.category : 'Kabel Data',
+          connector: locked && firstProd ? firstProd.connector : 'Type C',
+          qty: 1,
+          unitCost: locked && firstProd ? (Number(firstProd.cost_price) || 0) : 0,
+          isConsignment: Boolean(this.smartImport.defaultConsign),
+          consignorName: this.smartImport.defaultConsign ? (this.smartImport.defaultConsignor || '') : ''
+        });
+        this.refreshSmartImportModalBody();
+      },
+
+      removeSmartRow(idx) {
+        this.smartImport.rows.splice(idx, 1);
+        this.refreshSmartImportModalBody();
+      },
+
+      updateSmartRow(idx, field, val) {
+        const row = this.smartImport.rows[idx];
+        if (!row) return;
+        if (field === 'included') {
+          row.included = Boolean(val);
+        } else if (field === 'target') {
+          if (val === '__NEW__') {
+            row.action = 'create';
+            row.productId = '';
+          } else {
+            const p = this.products.find(x => x.id === val);
+            if (p) {
+              row.action = 'restock';
+              row.productId = p.id;
+              row.category = p.category;
+              row.connector = p.connector;
+              if (!row.unitCost) row.unitCost = Number(p.cost_price) || 0;
+              if (isConsignmentProduct(p)) {
+                row.isConsignment = true;
+                if (!row.consignorName) row.consignorName = p.consignor_name || '';
+              }
+            }
+          }
+          this.refreshSmartImportModalBody();
+          return;
+        } else if (field === 'name') {
+          row.name = val;
+        } else if (field === 'category') {
+          row.category = val;
+          this.refreshSmartImportModalBody();
+          return;
+        } else if (field === 'connector') {
+          row.connector = val;
+          this.refreshSmartImportModalBody();
+          return;
+        } else if (field === 'qty') {
+          row.qty = Math.max(1, Math.round(Number(val) || 1));
+        } else if (field === 'unitCost') {
+          row.unitCost = Math.max(0, Math.round(Number(val) || 0));
+          this.refreshSmartImportModalBody();
+          return;
+        } else if (field === 'isConsignment') {
+          row.isConsignment = Boolean(val);
+          this.refreshSmartImportModalBody();
+          return;
+        } else if (field === 'consignorName') {
+          row.consignorName = val;
+        }
+        const foot = document.getElementById('modal-footer');
+        if (foot) foot.innerHTML = this.buildSmartImportFooterHTML();
+      },
+
+      buildSmartImportModalHTML() {
+        const si = this.smartImport;
+        const locked = this.isCashierLocked();
+        const hideProfit = this.shouldHideProfit();
+        const hasKey = Boolean(this.getGeminiApiKey());
+        const consignors = this.getKnownConsignors();
+        const chGrab1 = getChannelInfo('grab', this.settings);
+        const chGrab2 = getChannelInfo('grab2', this.settings);
+
+        // Ringkasan kategori otomatis
+        const catCounts = {};
+        si.rows.filter(r => r.included).forEach(r => {
+          catCounts[r.category] = (catCounts[r.category] || 0) + (Number(r.qty) || 0);
+        });
+        const catSummary = Object.entries(catCounts).map(([k, v]) => `${k}: +${v}`).join(' · ');
+
+        return `
+        <div class="space-y-4">
+          <!-- Tab Pilihan: Chat WA vs Foto -->
+          <div class="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200">
+            <button type="button" onclick="app.setSmartImportTab('wa')" class="py-2 rounded-lg text-xs font-extrabold transition ${si.tab === 'wa' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+              💬 Dari Chat WA
+            </button>
+            <button type="button" onclick="app.setSmartImportTab('photo')" class="py-2 rounded-lg text-xs font-extrabold transition ${si.tab === 'photo' ? 'bg-white text-violet-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+              📷 Dari Foto / Nota
+            </button>
+          </div>
+
+          <!-- Default Sumber Stok -->
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center gap-3 text-xs">
+            <label class="flex items-center gap-2 font-bold text-slate-700 cursor-pointer">
+              <input type="checkbox" ${si.defaultConsign ? 'checked' : ''} onchange="app.updateSmartDefaults('defaultConsign', this.checked)" class="w-4 h-4 accent-fuchsia-600 rounded" />
+              Semua dari Sales Titip Jual
+            </label>
+            ${si.defaultConsign ? `
+              <input list="si-sales-list" value="${escapeHtml(si.defaultConsignor)}" oninput="app.updateSmartDefaults('defaultConsignor', this.value)" placeholder="Nama sales (cth. Sales Budi)" class="flex-1 min-w-[150px] px-2.5 py-1.5 text-xs bg-white border border-fuchsia-200 rounded-lg" />
+              <datalist id="si-sales-list">${consignors.map(c => `<option value="${escapeHtml(c)}"></option>`).join('')}</datalist>` : ''}
+            ${!hideProfit ? `
+              <select onchange="app.updateSmartDefaults('costMode', this.value)" class="ml-auto px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px] font-semibold">
+                <option value="average" ${si.costMode === 'average' ? 'selected' : ''}>HPP: Rata-Rata</option>
+                <option value="new" ${si.costMode === 'new' ? 'selected' : ''}>HPP: Harga Baru</option>
+              </select>` : ''}
+          </div>
+
+          ${si.tab === 'wa' ? `
+            <div class="space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <label class="text-xs font-bold text-slate-700">Tempel Pesan / List Barang dari WhatsApp</label>
+                <button type="button" onclick="app.fillSmartWaExample()" class="text-[11px] font-bold text-indigo-600 hover:underline">Coba Contoh</button>
+              </div>
+              <textarea id="si-wa-text" rows="4" oninput="app.updateSmartDefaults('rawText', this.value)" placeholder="Contoh:&#10;Kabel iP (putih) C-L 3pcs&#10;Kepala Charger PD 20W Type C 5pcs @25rb&#10;Headset Micro V8 4x 11000" class="w-full px-3 py-2.5 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500">${escapeHtml(si.rawText)}</textarea>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[10px] text-slate-500">Mendukung <code>3pcs</code>, <code>5x</code>, <code>@15rb</code>, <code>Rp 15.000</code>, <code>C-L</code>, <code>iP</code>, <code>V8</code>, <code>TC</code>, <code>HF</code>, <code>batok</code>, &amp; titip sales.</span>
+                <button type="button" onclick="app.runSmartWaParse()" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold shadow-sm">
+                  🔍 Deteksi &amp; Kategorikan Otomatis
+                </button>
+              </div>
+            </div>
+          ` : `
+            <div class="space-y-3">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label class="cursor-pointer flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-extrabold shadow-sm transition">
+                  📸 Ambil Foto (Kamera)
+                  <input type="file" accept="image/*" capture="environment" class="hidden" onchange="app.handleSmartPhotoSelected(this)" />
+                </label>
+                <label class="cursor-pointer flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-bold transition">
+                  🖼 Galeri / Screenshot WA
+                  <input type="file" accept="image/*" class="hidden" onchange="app.handleSmartPhotoSelected(this)" />
+                </label>
+              </div>
+
+              ${si.photoDataUrl ? `
+                <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row gap-3 items-start">
+                  <img src="${si.photoDataUrl}" alt="Preview nota atau screenshot WA" class="w-full sm:w-36 max-h-44 object-contain rounded-xl border border-slate-200 bg-white shrink-0" />
+                  <div class="flex-1 space-y-2.5 w-full">
+                    <div class="text-xs font-bold text-slate-800">Pilih Cara Membaca Foto:</div>
+                    <div class="flex flex-col gap-2">
+                      <button type="button" ${si.scanning ? 'disabled' : ''} onclick="app.scanPhotoWithOcr()" class="w-full py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-xs font-extrabold transition">
+                        ⚡ Scan Gratis Tanpa Key (OCR Browser)
+                      </button>
+                      <button type="button" ${si.scanning ? 'disabled' : ''} onclick="app.scanPhotoWithGemini()" class="w-full py-2 px-3 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:bg-slate-300 text-white text-xs font-extrabold transition">
+                        ✨ Scan AI Gemini ${hasKey ? '(Siap ✓)' : '(Terbaik Tulisan Tangan)'}
+                      </button>
+                    </div>
+                    <p class="text-[10px] text-slate-500 leading-snug">
+                      • <b>OCR Browser</b>: gratis 100%, cocok untuk screenshot chat WA &amp; nota ketik/cetak.<br/>
+                      • <b>AI Gemini</b>: paling akurat untuk tulisan tangan &amp; nota miring/kusut.
+                    </p>
+                  </div>
+                </div>` : `
+                <div class="py-6 px-4 text-center rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/70 text-xs text-slate-500">
+                  Foto <b>nota supplier</b>, <b>catatan stok</b>, atau <b>screenshot chat WA</b> agar produk, jumlah, dan kategorinya terdeteksi otomatis.
+                </div>`}
+
+              ${!hasKey ? `
+                <details class="rounded-xl bg-violet-50/60 border border-violet-200 px-3 py-2 text-[11px] text-violet-950">
+                  <summary class="font-bold cursor-pointer">Opsional: Pasang Gemini API Key (untuk tulisan tangan)</summary>
+                  <div class="mt-2 space-y-2">
+                    <div class="flex gap-2">
+                      <input id="si-gemini-key" type="password" placeholder="AIza... (tersimpan hanya di HP ini)" class="flex-1 px-2.5 py-1.5 text-[11px] bg-white border border-violet-200 rounded-lg font-mono" />
+                      <button type="button" onclick="app.saveGeminiKeyFromInput('si-gemini-key')" class="px-3 py-1.5 rounded-lg bg-violet-600 text-white text-[11px] font-bold">Simpan</button>
+                    </div>
+                    <p class="text-[10px] text-violet-800/80">Aman: hanya disimpan lokal di HP ini (tidak di-upload ke GitHub/Supabase).</p>
+                  </div>
+                </details>` : ''}
+
+              ${si.scanning ? `
+                <div class="p-3 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center gap-3 text-xs text-indigo-900">
+                  <div class="w-5 h-5 border-2 border-indigo-300 border-t-indigo-600 rounded-full animate-spin shrink-0"></div>
+                  <span id="si-scan-status" class="font-semibold">${escapeHtml(si.scanStatus || 'Memindai foto...')}</span>
+                </div>` : ''}
+
+              ${si.rawText ? `
+                <div class="space-y-1.5 pt-1">
+                  <div class="flex items-center justify-between">
+                    <label class="text-[11px] font-bold text-slate-600">Teks Terbaca dari Foto (bisa dirapikan lalu deteksi ulang)</label>
+                    <button type="button" onclick="app.runSmartWaParse()" class="text-[11px] font-bold text-indigo-600 hover:underline">↻ Deteksi Ulang</button>
+                  </div>
+                  <textarea id="si-wa-text" rows="3" oninput="app.updateSmartDefaults('rawText', this.value)" class="w-full px-3 py-2 text-[11px] bg-white border border-slate-200 rounded-xl font-mono">${escapeHtml(si.rawText)}</textarea>
+                </div>` : ''}
+            </div>
+          `}
+
+          ${si.lastError ? `<div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 leading-snug">${escapeHtml(si.lastError)}</div>` : ''}
+
+          <!-- HASIL DETEKSI & KATEGORISASI -->
+          <div class="pt-3 border-t border-slate-200 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="text-xs sm:text-sm font-extrabold text-slate-900">Hasil Deteksi &amp; Kategori (${si.rows.length} baris)</div>
+                ${catSummary ? `<div class="text-[11px] font-semibold text-indigo-700 mt-0.5">${escapeHtml(catSummary)}</div>` : ''}
+              </div>
+              <button type="button" onclick="app.addBlankSmartRow()" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold">+ Tambah Baris</button>
+            </div>
+
+            ${locked ? `<div class="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">Mode Kasir aktif: hanya dapat menambah stok (Restok) produk yang sudah ada. Pembuatan produk baru khusus Owner.</div>` : ''}
+
+            ${!si.rows.length ? `
+              <div class="py-5 text-center text-xs text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                Belum ada item di daftar review. Tempel teks WA atau scan foto di atas.
+              </div>` : `
+              <div class="space-y-2.5 max-h-[42vh] overflow-y-auto pr-0.5">
+                ${si.rows.map((r, idx) => {
+                  const targetVal = r.action === 'restock' && r.productId ? r.productId : '__NEW__';
+                  const isRestock = targetVal !== '__NEW__';
+                  const matchedProd = isRestock ? this.products.find(p => p.id === r.productId) : null;
+                  const pricePreviewCost = r.unitCost > 0 ? r.unitCost : (matchedProd ? Number(matchedProd.cost_price) || 0 : 0);
+                  const needCostHint = !hideProfit && pricePreviewCost <= 0;
+                  return `
+                  <div class="p-3 rounded-2xl border ${r.included ? (isRestock ? 'border-emerald-200 bg-emerald-50/25' : 'border-indigo-200 bg-indigo-50/25') : 'border-slate-200 bg-slate-50 opacity-60'} space-y-2">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <input type="checkbox" ${r.included ? 'checked' : ''} onchange="app.updateSmartRow(${idx}, 'included', this.checked)" class="w-4 h-4 accent-emerald-600 rounded shrink-0" />
+                        <select onchange="app.updateSmartRow(${idx}, 'target', this.value)" class="flex-1 min-w-0 px-2 py-1 text-[11px] font-bold bg-white border border-slate-200 rounded-lg">
+                          ${locked ? '' : `<option value="__NEW__" ${!isRestock ? 'selected' : ''}>➕ Buat Produk Baru</option>`}
+                          ${this.products.map(p => `<option value="${p.id}" ${targetVal === p.id ? 'selected' : ''}>↻ Restok: ${escapeHtml(p.name)} (${escapeHtml(p.connector)} · stok ${p.stock})</option>`).join('')}
+                        </select>
+                      </div>
+                      <button type="button" onclick="app.removeSmartRow(${idx})" aria-label="Hapus baris" class="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs shrink-0">×</button>
+                    </div>
+
+                    ${!isRestock ? `
+                      <div class="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <input type="text" value="${escapeHtml(r.name)}" oninput="app.updateSmartRow(${idx}, 'name', this.value)" placeholder="Nama produk baru" class="sm:col-span-6 px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-lg" />
+                        <select onchange="app.updateSmartRow(${idx}, 'category', this.value)" class="sm:col-span-3 px-2 py-1.5 text-[11px] font-bold bg-white border border-slate-200 rounded-lg">
+                          ${CATEGORIES.map(c => `<option value="${c}" ${r.category === c ? 'selected' : ''}>${c}</option>`).join('')}
+                        </select>
+                        <select onchange="app.updateSmartRow(${idx}, 'connector', this.value)" class="sm:col-span-3 px-2 py-1.5 text-[11px] font-bold rounded-lg border ${getConnectorBadgeClass(r.connector)}">
+                          ${CONNECTORS.map(c => `<option value="${c}" ${r.connector === c ? 'selected' : ''}>${c}</option>`).join('')}
+                        </select>
+                      </div>` : `
+                      <div class="flex flex-wrap items-center gap-1.5 text-[11px] pl-6">
+                        <span class="font-bold text-emerald-800">${escapeHtml(matchedProd ? matchedProd.name : r.name)}</span>
+                        <span class="text-[9px] font-bold px-1.5 py-0.5 rounded border bg-white text-slate-600 border-slate-200">${escapeHtml(r.category)}</span>
+                        <span class="text-[9px] font-bold px-1.5 py-0.5 rounded border ${getConnectorBadgeClass(r.connector)}">${escapeHtml(r.connector)}</span>
+                        ${matchedProd ? `<span class="text-[10px] text-slate-500">Stok: ${matchedProd.stock} → <b>${matchedProd.stock + (Number(r.qty) || 0)}</b></span>` : ''}
+                      </div>`}
+
+                    <div class="grid grid-cols-2 sm:grid-cols-12 gap-2 items-center pl-0 sm:pl-6">
+                      <div class="sm:col-span-3">
+                        <label class="block text-[9px] font-bold text-slate-500 uppercase">Tambah Qty</label>
+                        <input type="number" min="1" value="${r.qty}" oninput="app.updateSmartRow(${idx}, 'qty', this.value)" class="w-full px-2.5 py-1 text-xs font-extrabold bg-white border border-slate-200 rounded-lg" />
+                      </div>
+                      ${hideProfit ? '' : `
+                        <div class="sm:col-span-4">
+                          <label class="block text-[9px] font-bold ${needCostHint ? 'text-amber-700' : 'text-slate-500'} uppercase">${r.isConsignment ? 'Setor Sales (Rp)' : 'Modal / pcs (Rp)'}</label>
+                          <input type="number" min="0" value="${r.unitCost || ''}" placeholder="${matchedProd ? matchedProd.cost_price : 'opsional'}" onchange="app.updateSmartRow(${idx}, 'unitCost', this.value)" class="w-full px-2.5 py-1 text-xs font-bold bg-white border ${needCostHint ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200'} rounded-lg" />
+                        </div>`}
+                      <div class="col-span-2 ${hideProfit ? 'sm:col-span-9' : 'sm:col-span-5'} flex flex-wrap items-center gap-1.5 pt-2 sm:pt-3">
+                        <label class="flex items-center gap-1 text-[10px] font-bold text-fuchsia-700 cursor-pointer shrink-0">
+                          <input type="checkbox" ${r.isConsignment ? 'checked' : ''} onchange="app.updateSmartRow(${idx}, 'isConsignment', this.checked)" class="w-3.5 h-3.5 accent-fuchsia-600" />
+                          Titip
+                        </label>
+                        ${r.isConsignment ? `
+                          <input type="text" list="si-sales-list" value="${escapeHtml(r.consignorName)}" oninput="app.updateSmartRow(${idx}, 'consignorName', this.value)" placeholder="Nama sales" class="flex-1 min-w-[95px] px-2 py-1 text-[10px] bg-white border border-fuchsia-200 rounded-lg" />` : ''}
+                      </div>
+                    </div>
+
+                    ${(!hideProfit && pricePreviewCost > 0) ? `
+                      <div class="text-[10px] text-slate-500 pl-0 sm:pl-6 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>Harga jual auto →</span>
+                        <span class="text-blue-700 font-semibold">Toko: ${formatRp(computeAutoPrice(pricePreviewCost, 'toko', this.settings))}</span>
+                        <span class="text-emerald-700 font-semibold">${escapeHtml(chGrab1.short)}: ${formatRp(computeAutoPrice(pricePreviewCost, 'grab', this.settings))}</span>
+                        <span class="text-teal-700 font-semibold">${escapeHtml(chGrab2.short)}: ${formatRp(computeAutoPrice(pricePreviewCost, 'grab2', this.settings))}</span>
+                        <span class="text-orange-700 font-semibold">Shopee: ${formatRp(computeAutoPrice(pricePreviewCost, 'shopee', this.settings))}</span>
+                      </div>` : (needCostHint ? `<div class="text-[10px] text-amber-700 pl-0 sm:pl-6">ℹ️ Modal belum diisi (bisa disimpan dulu &amp; dilengkapi nanti saat nota harga datang).</div>` : '')}
+                  </div>`;
+                }).join('')}
+              </div>`}
+          </div>
+        </div>`;
+      },
+
+      async saveSmartImportBatch() {
+        const targets = this.smartImport.rows.filter(r => r.included && Number(r.qty) > 0);
+        if (!targets.length) {
+          showToast('Pilih minimal 1 item untuk dimasukkan ke stok.', 'warning');
+          return;
+        }
+        const locked = this.isCashierLocked();
+        for (const r of targets) {
+          if (r.action === 'create') {
+            if (locked) { showToast('Mode Kasir tidak bisa membuat produk baru. Pilih opsi Restok.', 'warning'); return; }
+            if (!String(r.name || '').trim()) { showToast('Ada produk baru yang namanya masih kosong.', 'warning'); return; }
+          }
+          if (r.isConsignment && !String(r.consignorName || '').trim()) {
+            showToast(`Isi nama sales untuk barang titip "${r.name}".`, 'warning');
+            return;
+          }
+        }
+
+        const txDate = getLocalDateStr(0);
+        const costMode = this.smartImport.costMode || 'average';
+        let createdCount = 0;
+        let restockedCount = 0;
+        let totalUnits = 0;
+        const failedRows = [];
+        const errors = [];
+
+        for (const r of targets) {
+          const qty = Math.max(1, Math.round(Number(r.qty) || 1));
+          const isConsign = Boolean(r.isConsignment);
+          const consignorName = isConsign ? String(r.consignorName || '').trim() : '';
+
+          try {
+            if (r.action === 'restock' && r.productId) {
+              const p = this.products.find(x => x.id === r.productId);
+              if (!p) throw new Error(`Produk ${r.name} tidak ditemukan.`);
+              const hasNewCost = Number(r.unitCost) > 0;
+              const unitCost = hasNewCost ? Math.round(Number(r.unitCost)) : (Number(p.cost_price) || 0);
+              const effMode = (hasNewCost && !isConsign) ? costMode : 'average';
+              const tx = {
+                id: genId('tx'),
+                invoice_no: (isConsign ? 'TTP-' : 'RST-') + txDate.replace(/-/g, '').slice(2) + '-' + String(Math.floor(Math.random() * 900) + 100),
+                tx_date: txDate,
+                type: isConsign ? 'consign_in' : 'restock',
+                channel: 'toko',
+                cashier: this.activeCashier,
+                items: [{ product_id: p.id, name: p.name, connector: p.connector, qty, unit_price: 0, unit_cost: unitCost, is_consignment: isConsign, consignor_name: consignorName }],
+                gross_sales: 0, discount: 0, platform_fee: 0, net_sales: 0,
+                total_cost: qty * unitCost, profit: 0,
+                note: isConsign ? `Import WA/Foto · Titip ${consignorName} (+${qty} pcs)` : `Import WA/Foto · Restok +${qty} pcs`,
+                status: 'active',
+                created_at: new Date().toISOString()
+              };
+
+              if (this.sbClient && this.dbStatus === 'online') {
+                const { error } = await this.sbClient.rpc('pos_restock', {
+                  p_product_id: p.id, p_qty: qty, p_unit_cost: unitCost, p_cost_mode: effMode, p_tx: tx
+                });
+                if (error) throw error;
+                if (isConsign) {
+                  const { error: uErr } = await this.sbClient.from('products').update({ is_consignment: true, consignor_name: consignorName }).eq('id', p.id);
+                  if (uErr && !/is_consignment|consignor_name/i.test(uErr.message || '')) throw uErr;
+                }
+              } else {
+                const newStock = p.stock + qty;
+                if (hasNewCost) {
+                  p.cost_price = (effMode === 'average' && newStock > 0)
+                    ? Math.round(((p.stock * p.cost_price) + (qty * unitCost)) / newStock)
+                    : unitCost;
+                }
+                p.stock = newStock;
+                if (isConsign) { p.is_consignment = true; p.consignor_name = consignorName; }
+                p.updated_at = new Date().toISOString();
+                this.transactions.unshift(tx);
+              }
+              restockedCount += 1;
+              totalUnits += qty;
+            } else {
+              const catPrefix = r.category === 'Kabel Data' ? 'KD' : r.category === 'Kepala Charger' ? 'KC' : r.category === 'Headset' ? 'HS' : 'LA';
+              const conPrefix = r.connector === 'Type C' ? 'C' : r.connector === 'Type Micro' ? 'M' : r.connector === 'Type L / iOS' ? 'L' : 'U';
+              const unitCost = Math.max(0, Math.round(Number(r.unitCost) || 0));
+              const newProd = {
+                id: genId('p'),
+                sku: `${isConsign ? 'TT-' : ''}${catPrefix}-${conPrefix}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+                name: String(r.name || '').trim(),
+                category: CATEGORIES.includes(r.category) ? r.category : 'Lainnya',
+                connector: CONNECTORS.includes(r.connector) ? r.connector : 'Universal',
+                stock: qty,
+                min_stock: 5,
+                cost_price: unitCost,
+                is_consignment: isConsign,
+                consignor_name: consignorName,
+                custom_toko_price: null,
+                custom_grab_price: null,
+                custom_grab2_price: null,
+                custom_shopee_price: null,
+                updated_at: new Date().toISOString()
+              };
+              const tx = {
+                id: genId('tx'),
+                invoice_no: (isConsign ? 'TTP-' : 'RST-') + txDate.replace(/-/g, '').slice(2) + '-' + String(Math.floor(Math.random() * 900) + 100),
+                tx_date: txDate,
+                type: isConsign ? 'consign_in' : 'restock',
+                channel: 'toko',
+                cashier: this.activeCashier,
+                items: [{ product_id: newProd.id, name: newProd.name, connector: newProd.connector, qty, unit_price: 0, unit_cost: unitCost, is_consignment: isConsign, consignor_name: consignorName }],
+                gross_sales: 0, discount: 0, platform_fee: 0, net_sales: 0,
+                total_cost: qty * unitCost, profit: 0,
+                note: `Import WA/Foto · Produk baru${isConsign ? ` (Titip ${consignorName})` : ''}`,
+                status: 'active',
+                created_at: new Date().toISOString()
+              };
+
+              if (this.sbClient && this.dbStatus === 'online') {
+                const { error: pErr } = await this.sbClient.from('products').upsert(newProd);
+                if (pErr) throw pErr;
+                const { error: tErr } = await this.sbClient.from('transactions').insert(tx);
+                if (tErr) throw tErr;
+              } else {
+                this.products.unshift(newProd);
+                this.transactions.unshift(tx);
+              }
+              createdCount += 1;
+              totalUnits += qty;
+            }
+          } catch (err) {
+            failedRows.push(r);
+            errors.push(`${r.name}: ${err.message}`);
+          }
+        }
+
+        if (this.sbClient && this.dbStatus === 'online') {
+          try { await this.fetchSupabaseData(); } catch (e) {}
+        } else {
+          this.saveLocalProducts();
+          this.saveLocalTransactions();
+        }
+
+        if (failedRows.length) {
+          this.smartImport.rows = failedRows;
+          this.smartImport.lastError = `Sebagian gagal disimpan: ${errors.join(' | ')}`;
+          this.refreshSmartImportModalBody();
+          this.render();
+          showToast(`Tersimpan ${createdCount + restockedCount} item, ${failedRows.length} gagal.`, 'warning');
+          return;
+        }
+
+        this.smartImport.rawText = '';
+        this.smartImport.photoDataUrl = '';
+        this.smartImport.photoBase64 = '';
+        this.smartImport.rows = [];
+        this.smartImport.lastError = '';
+        this.closeModal();
+        this.view = 'inventory';
+        this.render();
+        showToast(`Berhasil! ${createdCount} produk baru & ${restockedCount} restok (+${totalUnits} pcs) masuk otomatis.`, 'success');
       },
 
       // -----------------------------------------------------------------------
