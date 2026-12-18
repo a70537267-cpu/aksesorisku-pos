@@ -1036,6 +1036,7 @@ end $$;`;
       syncAck: {},
       smartImport: { tab: 'text', text: '', items: [], costMode: 'average', statusText: '', isBusy: false },
       lastReceiptTx: null,
+      simCost: 20000,
 
       sbClient: null,
       sbChannels: [],
@@ -4179,7 +4180,8 @@ end $$;`;
 
       renderSettingsPricingTab() {
         const s = this.settings;
-        const sampleCost = 20000;
+        const simCost = Math.max(0, Number(this.simCost) || 0);
+        const presets = [10000, 15000, 20000, 22500, 30000, 50000];
         return `
         <form onsubmit="event.preventDefault(); app.savePricingSettings()" class="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm space-y-4">
           <div>
@@ -4189,14 +4191,14 @@ end $$;`;
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label class="block text-[11px] font-bold text-slate-700 mb-1">Metode Perhitungan</label>
-              <select id="st-method" class="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl font-semibold">
+              <select id="st-method" onchange="app.updatePricingSimulation()" class="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl font-semibold">
                 <option value="grossup" ${s.pricingMethod === 'grossup' ? 'selected' : ''}>Gross-Up Komisi (Untung bersih utuh setelah dipotong)</option>
                 <option value="simple" ${s.pricingMethod === 'simple' ? 'selected' : ''}>Markup Tambahan Sederhana</option>
               </select>
             </div>
             <div>
               <label class="block text-[11px] font-bold text-slate-700 mb-1">Pembulatan Harga Otomatis</label>
-              <select id="st-round" class="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl font-semibold">
+              <select id="st-round" onchange="app.updatePricingSimulation()" class="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl font-semibold">
                 <option value="1" ${Number(s.roundStep) === 1 ? 'selected' : ''}>Tanpa pembulatan (Rp 1)</option>
                 <option value="100" ${Number(s.roundStep) === 100 ? 'selected' : ''}>Ke atas Rp 100</option>
                 <option value="500" ${Number(s.roundStep) === 500 ? 'selected' : ''}>Ke atas Rp 500</option>
@@ -4209,30 +4211,156 @@ end $$;`;
             ${CHANNEL_KEYS.map(ch => {
               const cfg = s.channels[ch];
               const isGrab = ch === 'grab' || ch === 'grab2';
-              const autoEx = getAutoPrice(sampleCost, ch, s);
+              const autoEx = getAutoPrice(simCost, ch, s);
               return `
                 <div class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2.5">
                   <div class="flex items-center justify-between gap-2">
-                    ${getChannelBadgeHTML(ch, s)}
-                    <span class="text-[10px] font-bold text-slate-500">Contoh modal 20rb → ${formatRp(autoEx)}</span>
+                    <span id="st-${ch}-badge">${getChannelBadgeHTML(ch, s)}</span>
+                    <span id="st-${ch}-example" class="text-[10px] font-bold text-slate-500">${simCost > 0 ? `Modal ${formatShortRp(simCost)} → ${formatRp(autoEx)}` : 'Isi modal simulasi'}</span>
                   </div>
                   ${isGrab ? `
                     <div>
                       <label class="block text-[10px] font-bold text-slate-600 mb-0.5">Nama Toko ${ch === 'grab' ? 'Grab 1' : 'Grab 2'} (Bebas Diedit)</label>
-                      <input id="st-${ch}-name" type="text" value="${escapeHtml(ch === 'grab' ? s.grab1Name : s.grab2Name)}" class="w-full px-3 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" />
+                      <input id="st-${ch}-name" type="text" value="${escapeHtml(ch === 'grab' ? s.grab1Name : s.grab2Name)}" oninput="app.updatePricingSimulation()" class="w-full px-3 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" />
                     </div>` : ''}
                   <div class="grid grid-cols-3 gap-2">
-                    <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Margin %</label><input id="st-${ch}-margin" type="number" step="0.5" min="0" value="${cfg.marginPct}" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
-                    <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Komisi %</label><input id="st-${ch}-comm" type="number" step="0.5" min="0" max="85" value="${cfg.commissionPct}" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
-                    <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Biaya Tetap</label><input id="st-${ch}-fixed" type="number" min="0" value="${cfg.fixedFee}" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
+                    <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Margin %</label><input id="st-${ch}-margin" type="number" step="0.5" min="0" value="${cfg.marginPct}" oninput="app.updatePricingSimulation()" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
+                    <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Komisi %</label><input id="st-${ch}-comm" type="number" step="0.5" min="0" max="85" value="${cfg.commissionPct}" oninput="app.updatePricingSimulation()" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
+                    <div><label class="block text-[10px] font-bold text-slate-600 mb-0.5">Biaya Tetap</label><input id="st-${ch}-fixed" type="number" min="0" value="${cfg.fixedFee}" oninput="app.updatePricingSimulation()" class="w-full px-2.5 py-1.5 text-xs font-bold bg-white border border-slate-200 rounded-xl" /></div>
                   </div>
                 </div>`;
             }).join('')}
           </div>
+
+          <!-- Simulasi Harga Otomatis (Live sebelum simpan) -->
+          <div class="p-4 rounded-2xl bg-indigo-50/60 border border-indigo-200 space-y-3">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-extrabold text-indigo-950">Simulasi Harga Jual Otomatis</h3>
+                <p class="text-[11px] text-indigo-800/80">Ubah angka modal atau rumus di atas — hasil langsung berubah otomatis sebelum disimpan.</p>
+              </div>
+              <span class="self-start sm:self-auto px-2.5 py-1 rounded-full bg-white border border-indigo-200 text-[10px] font-bold text-indigo-700 whitespace-nowrap">Pratinjau Live</span>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-end">
+              <div class="lg:col-span-4">
+                <label class="block text-[11px] font-bold text-indigo-900 mb-1">Harga Modal Simulasi (Rp)</label>
+                <input id="st-sim-cost" type="number" min="0" inputmode="numeric" value="${simCost || ''}" oninput="app.simCost=Math.max(0,Number(this.value)||0); app.updatePricingSimulation()" placeholder="Contoh: 20000" class="w-full px-3 py-2 text-sm font-extrabold bg-white border border-indigo-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div class="lg:col-span-5 flex flex-wrap gap-1.5">
+                ${presets.map(val => `<button type="button" onclick="app.setSimCost(${val})" class="px-2.5 py-2 rounded-xl bg-white hover:bg-indigo-100 border border-indigo-200 text-[11px] font-bold text-indigo-800 transition">${val === 22500 ? '22,5rb' : formatShortRp(val)}</button>`).join('')}
+              </div>
+              ${this.products.length ? `
+                <div class="lg:col-span-3">
+                  <label class="block text-[10px] font-bold text-indigo-900 mb-1">Ambil dari Produk</label>
+                  <select onchange="if(this.value!==''){app.setSimCost(Number(this.value)); this.value='';}" class="w-full px-2.5 py-2 text-xs font-semibold bg-white border border-indigo-200 rounded-xl">
+                    <option value="">Pilih produk stok...</option>
+                    ${this.products.map(p => `<option value="${Number(p.cost_price) || 0}">${escapeHtml(p.name)} (${formatShortRp(p.cost_price)})</option>`).join('')}
+                  </select>
+                </div>` : ''}
+            </div>
+
+            <div id="st-sim-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              ${this.buildPricingSimGridHTML(simCost, s)}
+            </div>
+            <p class="text-[10px] text-indigo-900/75 leading-relaxed">💡 <b>Tips:</b> Persentase laba riil dihitung dari harga modal setelah dikurangi potongan komisi &amp; biaya tetap, lalu dibulatkan ke atas sesuai opsi pembulatan.</p>
+          </div>
+
           <div class="flex justify-end">
             <button type="submit" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold shadow-sm">Simpan Rumus &amp; Nama Toko</button>
           </div>
         </form>`;
+      },
+
+      setSimCost(val) {
+        this.simCost = Math.max(0, Number(val) || 0);
+        const el = document.getElementById('st-sim-cost');
+        if (el) el.value = this.simCost || '';
+        this.updatePricingSimulation();
+      },
+
+      readDraftPricingSettings() {
+        const draft = normalizeSettings(this.settings);
+        const methodEl = document.getElementById('st-method');
+        const roundEl = document.getElementById('st-round');
+        const g1El = document.getElementById('st-grab-name');
+        const g2El = document.getElementById('st-grab2-name');
+        if (methodEl) draft.pricingMethod = methodEl.value || 'grossup';
+        if (roundEl) draft.roundStep = parseInt(roundEl.value, 10) || 500;
+        if (g1El && String(g1El.value || '').trim()) draft.grab1Name = String(g1El.value).trim();
+        if (g2El && String(g2El.value || '').trim()) draft.grab2Name = String(g2El.value).trim();
+        for (const ch of CHANNEL_KEYS) {
+          const mEl = document.getElementById(`st-${ch}-margin`);
+          const cEl = document.getElementById(`st-${ch}-comm`);
+          const fEl = document.getElementById(`st-${ch}-fixed`);
+          draft.channels[ch] = {
+            marginPct: mEl ? Math.max(0, Number(mEl.value) || 0) : draft.channels[ch].marginPct,
+            commissionPct: cEl ? Math.max(0, Math.min(85, Number(cEl.value) || 0)) : draft.channels[ch].commissionPct,
+            fixedFee: fEl ? Math.max(0, Number(fEl.value) || 0) : draft.channels[ch].fixedFee
+          };
+        }
+        return draft;
+      },
+
+      buildPricingSimGridHTML(cost, draft) {
+        const c = Math.max(0, Number(cost) || 0);
+        if (c <= 0) {
+          return `<div class="col-span-full p-4 rounded-xl bg-white border border-indigo-200/80 text-center text-xs text-slate-500">Masukkan nominal <b>Harga Modal Simulasi</b> (lebih dari Rp 0) untuk melihat rincian harga jual &amp; laba per channel.</div>`;
+        }
+        return CHANNEL_KEYS.map(ch => {
+          const cfg = draft.channels[ch];
+          const price = getAutoPrice(c, ch, draft);
+          const fee = calcPlatformFeeForOrder(price, ch, draft);
+          const net = price - fee;
+          const profit = net - c;
+          const effMargin = Math.round((profit / c) * 1000) / 10;
+          const feeDetail = cfg.commissionPct > 0 || cfg.fixedFee > 0
+            ? `${cfg.commissionPct}%${cfg.fixedFee > 0 ? ` + ${formatShortRp(cfg.fixedFee)}` : ''}`
+            : '0%';
+          const warnText = profit < 0
+            ? 'Rugi! Naikkan margin atau cek komisi'
+            : (draft.pricingMethod === 'simple' && cfg.commissionPct > 0 && effMargin + 0.5 < cfg.marginPct
+              ? `Di bawah target ${cfg.marginPct}% (coba Gross-Up)`
+              : '');
+          return `
+            <div class="p-3 rounded-2xl bg-white border ${profit < 0 ? 'border-rose-300' : 'border-slate-200'} shadow-sm space-y-2">
+              <div class="flex items-center justify-between gap-1.5">
+                ${getChannelBadgeHTML(ch, draft)}
+                <span class="text-[10px] font-bold text-slate-400">Target ${cfg.marginPct}%</span>
+              </div>
+              <div>
+                <div class="text-[10px] font-semibold text-slate-500">Harga Jual Otomatis</div>
+                <div class="text-base sm:text-lg font-extrabold ${CHANNEL_STYLE[ch].text}">${formatRp(price)}</div>
+              </div>
+              <div class="space-y-1 pt-1.5 border-t border-slate-100 text-[11px]">
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Potongan (${feeDetail})</span><span class="font-semibold text-orange-600">${fee > 0 ? `−${formatRp(fee)}` : 'Rp 0'}</span></div>
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Terima Bersih</span><b class="text-slate-800">${formatRp(net)}</b></div>
+                <div class="flex justify-between gap-1 pt-1 border-t border-slate-100">
+                  <span class="font-bold text-slate-700">Laba Bersih</span>
+                  <b class="${profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${profit >= 0 ? '+' : ''}${formatRp(profit)}</b>
+                </div>
+                <div class="text-right text-[10px] font-bold ${profit >= 0 ? 'text-emerald-700' : 'text-rose-600'}">Margin riil: ${effMargin}%</div>
+              </div>
+              ${warnText ? `<div class="p-1.5 rounded-lg text-[10px] font-bold ${profit < 0 ? 'bg-rose-50 text-rose-700' : 'bg-amber-50 text-amber-800'}">${warnText}</div>` : ''}
+            </div>`;
+        }).join('');
+      },
+
+      updatePricingSimulation() {
+        const draft = this.readDraftPricingSettings();
+        const cost = Math.max(0, Number(this.simCost) || 0);
+        for (const ch of CHANNEL_KEYS) {
+          const bEl = document.getElementById(`st-${ch}-badge`);
+          const exEl = document.getElementById(`st-${ch}-example`);
+          if (bEl) bEl.innerHTML = getChannelBadgeHTML(ch, draft);
+          if (exEl) {
+            exEl.textContent = cost > 0
+              ? `Modal ${formatShortRp(cost)} → ${formatRp(getAutoPrice(cost, ch, draft))}`
+              : 'Isi modal simulasi';
+          }
+        }
+        const gridEl = document.getElementById('st-sim-grid');
+        if (gridEl) gridEl.innerHTML = this.buildPricingSimGridHTML(cost, draft);
       },
 
       async savePricingSettings() {
